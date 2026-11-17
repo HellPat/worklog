@@ -18,11 +18,25 @@ pub fn devices(output: bool) -> Result<Vec<String>> {
     Ok(names)
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct AudioSettings {
+    pub retain_audio: bool,
+    pub transcribe: bool,
     pub model: crate::local_audio::ModelChoice,
     pub input: String,
     pub output: String,
+}
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            retain_audio: true,
+            transcribe: true,
+            model: Default::default(),
+            input: SYSTEM_DEFAULT.into(),
+            output: SYSTEM_DEFAULT.into(),
+        }
+    }
 }
 impl AudioSettings {
     pub fn load(path: &Path) -> Self {
@@ -31,6 +45,8 @@ impl AudioSettings {
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .unwrap_or_default();
         Self {
+            retain_audio: value["retain_audio"].as_bool().unwrap_or(true),
+            transcribe: value["transcribe"].as_bool().unwrap_or(true),
             model: serde_json::from_value(value["model"].clone()).unwrap_or_default(),
             input: value["input"].as_str().unwrap_or(SYSTEM_DEFAULT).into(),
             output: value["output"].as_str().unwrap_or(SYSTEM_DEFAULT).into(),
@@ -41,7 +57,7 @@ impl AudioSettings {
         std::fs::write(
             &temporary,
             serde_json::to_vec_pretty(
-                &serde_json::json!({"input": self.input, "output": self.output, "model": self.model}),
+                &serde_json::json!({"input": self.input, "output": self.output, "model": self.model, "retain_audio":self.retain_audio,"transcribe":self.transcribe}),
             )?,
         )?;
         std::fs::rename(temporary, path)?;
@@ -57,6 +73,8 @@ mod tests {
         let path = dir.path().join("audio.json");
         assert_eq!(AudioSettings::load(&path).input, SYSTEM_DEFAULT);
         AudioSettings {
+            retain_audio: true,
+            transcribe: true,
             model: crate::local_audio::ModelChoice::Parakeet,
             input: "Microphone".into(),
             output: "Headphones".into(),
@@ -69,7 +87,7 @@ mod tests {
         std::fs::write(&path, r#"{"input":"Old mic","output":"Old output"}"#)?;
         assert_eq!(
             AudioSettings::load(&path).model,
-            crate::local_audio::ModelChoice::Nemotron
+            crate::local_audio::ModelChoice::Parakeet
         );
         Ok(())
     }

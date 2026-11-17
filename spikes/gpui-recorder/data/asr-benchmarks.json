@@ -1,0 +1,38 @@
+{
+  "version": "1.15.1",
+  "published": "2026-11-10",
+  "retrieved": "2026-11-11",
+  "source": "https://huggingface.co/spaces/hf-audio/open_asr_leaderboard?version=1.15.1",
+  "models": [
+    {
+      "model_id": "nvidia/nemotron-3.5-asr-streaming-0.6b",
+      "wer": [
+        11.09,
+        8.94,
+        5.44,
+        9.41
+      ],
+      "rtfx": 1353.11
+    },
+    {
+      "model_id": "openai/whisper-large-v3-turbo",
+      "wer": [
+        8.75,
+        6.12,
+        3.85,
+        6.74
+      ],
+      "rtfx": 808.92
+    },
+    {
+      "model_id": "nvidia/parakeet-tdt-0.6b-v3",
+      "wer": [
+        7.04,
+        4.12,
+        3.71,
+        5.4
+      ],
+      "rtfx": 6321.9
+    }
+  ]
+}

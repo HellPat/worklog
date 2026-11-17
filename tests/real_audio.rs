@@ -30,9 +30,16 @@ fn real_streaming_audio_reaches_app_and_survives_restart() -> Result<()> {
     for event in rx.try_iter() {
         match event {
             AudioEvent::Transcript(segment) => app.ingest(segment),
-            AudioEvent::Error(error) => anyhow::bail!(error),
+            AudioEvent::Error(error) | AudioEvent::TranscriptionUnavailable(error) => {
+                anyhow::bail!(error)
+            }
             AudioEvent::Partial { .. } => partial_seen = true,
-            AudioEvent::Ready | AudioEvent::SourceReady { .. } | AudioEvent::Flushed { .. } => {}
+            AudioEvent::Ready
+            | AudioEvent::SourceReady { .. }
+            | AudioEvent::Recovering { .. }
+            | AudioEvent::TranscriptionConnection { .. }
+            | AudioEvent::DeviceReady { .. }
+            | AudioEvent::Flushed { .. } => {}
         }
     }
     ensure!(partial_seen, "Real streaming ASR did not emit draft text");
@@ -78,6 +85,7 @@ fn actual_output_device_streams_to_model_and_retains_audio_only_when_enabled() -
         runtime.port,
         vec![("system audio".into(), true, String::new())],
         CaptureOptions {
+            transcribe: true,
             model: ModelChoice::Nemotron,
             audio_directory: Some(directory.path().into()),
             retain_audio: true,
@@ -88,9 +96,14 @@ fn actual_output_device_streams_to_model_and_retains_audio_only_when_enabled() -
     loop {
         match rx.recv_timeout(Duration::from_secs(100))? {
             AudioEvent::Ready => break,
-            AudioEvent::Error(error) => anyhow::bail!(error),
+            AudioEvent::Error(error) | AudioEvent::TranscriptionUnavailable(error) => {
+                anyhow::bail!(error)
+            }
             AudioEvent::Transcript(_)
             | AudioEvent::SourceReady { .. }
+            | AudioEvent::Recovering { .. }
+            | AudioEvent::TranscriptionConnection { .. }
+            | AudioEvent::DeviceReady { .. }
             | AudioEvent::Flushed { .. }
             | AudioEvent::Partial { .. } => {}
         }
@@ -168,7 +181,8 @@ fn actual_output_device_streams_to_model_and_retains_audio_only_when_enabled() -
     );
     let files = std::fs::read_dir(directory.path())?.collect::<std::io::Result<Vec<_>>>()?;
     ensure!(files.len() == 1, "Expected one retained audio file");
-    let wav = hound::WavReader::open(files[0].path())?;
+    let prepared = team_up::audio_archive::prepare_wav(&files[0].path())?;
+    let wav = hound::WavReader::open(prepared.path())?;
     ensure!(wav.duration() > 16000, "Retained audio is empty");
     println!("Actual output-device transcript: {transcript}");
     Ok(())
@@ -245,7 +259,9 @@ fn parakeet_streams_fixture_audio_and_persists_transcript() -> Result<()> {
                 final_text.push_str(&segment.text);
                 journal.append(team_up::model::Event::Transcript { segment })?;
             }
-            AudioEvent::Error(error) => anyhow::bail!(error),
+            AudioEvent::Error(error) | AudioEvent::TranscriptionUnavailable(error) => {
+                anyhow::bail!(error)
+            }
             _ => {}
         }
     }

@@ -27,7 +27,8 @@ CREATE TABLE transcript_audio (
     "id" TEXT PRIMARY KEY,
     "utterance_id" INTEGER NOT NULL UNIQUE REFERENCES utterances(id) ON DELETE CASCADE,
     "end" INTEGER NOT NULL,
-    "source" TEXT NOT NULL
+    "source" TEXT NOT NULL,
+    "received_at" INTEGER
 );
 
 CREATE TABLE timeline_entries (
@@ -47,13 +48,21 @@ CREATE TABLE span_breakpoints (
     CHECK("start_id" != "end_id")
 );
 
+CREATE TABLE activity_compression_dictionaries (
+    "id" INTEGER PRIMARY KEY,
+    "dictionary" BLOB NOT NULL
+);
+
 CREATE TABLE activity_events (
     "id" INTEGER PRIMARY KEY,
     "event_id" TEXT NOT NULL UNIQUE,
     "time" INTEGER NOT NULL,
     "application" TEXT NOT NULL,
     "action" TEXT NOT NULL,
-    "payload" TEXT NOT NULL
+    "payload" TEXT NOT NULL,
+    "payload_zstd" BLOB,
+    "payload_bytes" INTEGER,
+    "dictionary_id" INTEGER
 );
 CREATE INDEX activity_events_time ON activity_events("time");
 
@@ -145,7 +154,7 @@ BEGIN
     INSERT INTO reader_changes("entity_key","kind","time","previous_kind","previous_time","operation","payload") VALUES('activity:' || NEW."event_id",'activity',NEW."time",NULL,NULL,'upsert',json_object('id','activity:' || NEW."event_id",'kind','activity','time_ms',NEW."time",'application',NEW."application",'action',NEW."action",'text',COALESCE(json_extract(NEW."payload",'$.target'), ''),'window',json_extract(NEW."payload",'$.window'),'url',json_extract(NEW."payload",'$.url')));
 END;
 CREATE TRIGGER reader_activity_events_update AFTER UPDATE ON activity_events
-WHEN (OLD."id" <> NEW."id" OR (OLD."id" IS NULL AND NEW."id" IS NOT NULL) OR (OLD."id" IS NOT NULL AND NEW."id" IS NULL)) OR (OLD."event_id" <> NEW."event_id" OR (OLD."event_id" IS NULL AND NEW."event_id" IS NOT NULL) OR (OLD."event_id" IS NOT NULL AND NEW."event_id" IS NULL)) OR (OLD."time" <> NEW."time" OR (OLD."time" IS NULL AND NEW."time" IS NOT NULL) OR (OLD."time" IS NOT NULL AND NEW."time" IS NULL)) OR (OLD."application" <> NEW."application" OR (OLD."application" IS NULL AND NEW."application" IS NOT NULL) OR (OLD."application" IS NOT NULL AND NEW."application" IS NULL)) OR (OLD."action" <> NEW."action" OR (OLD."action" IS NULL AND NEW."action" IS NOT NULL) OR (OLD."action" IS NOT NULL AND NEW."action" IS NULL)) OR (OLD."payload" <> NEW."payload" OR (OLD."payload" IS NULL AND NEW."payload" IS NOT NULL) OR (OLD."payload" IS NOT NULL AND NEW."payload" IS NULL))
+WHEN OLD."event_id" <> NEW."event_id" OR OLD."time" <> NEW."time" OR OLD."application" <> NEW."application" OR OLD."action" <> NEW."action" OR json_object('target',json_extract(OLD."payload",'$.target'),'window',json_extract(OLD."payload",'$.window'),'url',json_extract(OLD."payload",'$.url')) <> json_object('target',json_extract(NEW."payload",'$.target'),'window',json_extract(NEW."payload",'$.window'),'url',json_extract(NEW."payload",'$.url')) OR (OLD."payload" <> NEW."payload" AND (NEW."payload_zstd" IS NULL OR OLD."payload_zstd" = NEW."payload_zstd"))
 BEGIN
     INSERT INTO reader_changes("entity_key","kind","time","previous_kind","previous_time","operation","payload") VALUES('activity:' || NEW."event_id",'activity',NEW."time",'activity',OLD."time",'upsert',json_object('id','activity:' || NEW."event_id",'kind','activity','time_ms',NEW."time",'application',NEW."application",'action',NEW."action",'text',COALESCE(json_extract(NEW."payload",'$.target'), ''),'window',json_extract(NEW."payload",'$.window'),'url',json_extract(NEW."payload",'$.url')));
 END;
@@ -153,3 +162,76 @@ CREATE TRIGGER reader_activity_events_delete AFTER DELETE ON activity_events
 BEGIN
     INSERT INTO reader_changes("entity_key","kind","time","previous_kind","previous_time","operation","payload") VALUES('activity:' || OLD."event_id",'activity',OLD."time",NULL,NULL,'delete',json_object('id','activity:' || OLD."event_id"));
 END;
+
+-- A legacy/raw writer replacing JSON invalidates the old compressed body.
+CREATE TRIGGER activity_payload_replaced AFTER UPDATE OF "payload" ON activity_events
+WHEN NEW."payload_zstd" IS NOT NULL AND OLD."payload" <> NEW."payload" AND OLD."payload_zstd" = NEW."payload_zstd"
+BEGIN
+    UPDATE activity_events SET "payload_zstd"=NULL,"payload_bytes"=NULL,"dictionary_id"=NULL WHERE "id"=NEW."id";
+END;
+
+-- Agent access is separate from transcript, annotations, and raw activity.
+CREATE TABLE access_ranges (
+    "id" TEXT PRIMARY KEY,
+    "nonce" TEXT NOT NULL,
+    "issued_at" INTEGER,
+    "created_at" INTEGER NOT NULL,
+    "expires_at" INTEGER NOT NULL,
+    "closed_at" INTEGER,
+    "transcript" INTEGER NOT NULL DEFAULT 1 CHECK("transcript" IN (0,1)),
+    "activity" INTEGER NOT NULL DEFAULT 0 CHECK("activity" IN (0,1)),
+    "last_used_at" INTEGER,
+    "expiry_minutes" INTEGER
+);
+CREATE TABLE access_intervals (
+    "id" INTEGER PRIMARY KEY,
+    "range_id" TEXT NOT NULL REFERENCES access_ranges(id) ON DELETE CASCADE,
+    "start" INTEGER NOT NULL,
+    "end" INTEGER,
+    CHECK("end" IS NULL OR "end" > "start")
+);
+CREATE INDEX access_intervals_range ON access_intervals("range_id", "start");
+CREATE UNIQUE INDEX access_intervals_running ON access_intervals("range_id") WHERE "end" IS NULL;
+
+CREATE TABLE sensor_commands ("id" TEXT PRIMARY KEY, "result_id" INTEGER NOT NULL);
+
+-- Content identity makes offline imports idempotent despite non-deterministic ASR.
+CREATE TABLE audio_imports (
+    "id" TEXT PRIMARY KEY,
+    "audio_sha256" TEXT NOT NULL,
+    "file_path" TEXT NOT NULL,
+    "audio_start" INTEGER NOT NULL,
+    "range_start" INTEGER NOT NULL,
+    "range_end" INTEGER NOT NULL,
+    "source" TEXT NOT NULL,
+    "engine" TEXT NOT NULL,
+    "imported_at" INTEGER NOT NULL,
+    "message_count" INTEGER NOT NULL
+);
+CREATE TABLE audio_import_messages (
+    "import_id" TEXT NOT NULL REFERENCES audio_imports(id) ON DELETE CASCADE,
+    "message_id" INTEGER NOT NULL UNIQUE REFERENCES utterances(id) ON DELETE CASCADE,
+    PRIMARY KEY(import_id, message_id)
+);
+
+-- Local context sessions replace token access. Legacy tables stay for upgrades.
+CREATE TABLE context_sessions (
+ "id" TEXT PRIMARY KEY,
+ "name" TEXT NOT NULL,
+ "created_at" INTEGER NOT NULL,
+ "finished_at" INTEGER,
+ "deleted_at" INTEGER,
+ "transcript" INTEGER NOT NULL DEFAULT 1 CHECK("transcript" IN (0,1)),
+ "activity" INTEGER NOT NULL DEFAULT 0 CHECK("activity" IN (0,1)),
+ "last_used_at" INTEGER
+);
+CREATE TABLE context_intervals (
+ "id" INTEGER PRIMARY KEY,
+ "session_id" TEXT NOT NULL REFERENCES context_sessions(id) ON DELETE CASCADE,
+ "start" INTEGER NOT NULL,
+ "end" INTEGER,
+ CHECK("end" IS NULL OR "end" > "start")
+);
+CREATE INDEX context_intervals_session ON context_intervals("session_id", "start");
+CREATE UNIQUE INDEX context_intervals_running ON context_intervals("session_id") WHERE "end" IS NULL;
+CREATE TABLE context_migrations ("id" INTEGER PRIMARY KEY);

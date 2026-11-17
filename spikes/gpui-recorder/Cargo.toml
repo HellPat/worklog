@@ -5,14 +5,14 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-gpui-kit = "=0.9.1"
+gpui-kit = {version="=0.9.1",optional=true}
 # Renderer frame readback for in-memory blurred modal backdrops.
-gpui-capture = { package = "gpui-pre-platform", version = "=0.3.12", features = ["test-support"] }
+gpui-capture = { package = "gpui-pre-platform", version = "=0.3.12", features = ["test-support"],optional=true }
 anyhow = "1"
-image = { version = "=0.25.10", default-features = false }
+image = { version = "=0.25.10", default-features = false,optional=true }
 cpal = "=0.18.2"
-tray-icon = { version = "=0.26.1", default-features = false }
-gpui-kit-assets = "=0.9.1"
+tray-icon = { version = "=0.26.1", default-features = false, optional = true }
+gpui-kit-assets = {version="=0.9.1",optional=true}
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -24,9 +24,13 @@ chrono-tz = "0.10"
 rusqlite = { version = "0.38", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 sonora = "=0.3.0"
+opus = "=0.4.0"
+ogg = "=0.9.2"
 gcf = "=3.0.1"
 clap = { version = "=4.6.7", features = ["derive"] }
 base64 = "=0.22.1"
+sha2 = "=0.10.9"
+zstd = "=0.13.3"
 
 [dev-dependencies]
 serde_json = "1"
@@ -40,3 +44,34 @@ harness = false
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+[[test]]
+name = "sensor_contract"
+harness = false
+
+[features]
+model-tests = []
+default = ["desktop"]
+desktop = ["dep:gpui-kit","dep:gpui-capture","dep:gpui-kit-assets","dep:tray-icon","dep:image"]
+test-support = ["desktop","gpui-kit/test-support"]
+
+[[test]]
+name = "gui_contract"
+harness = false
+required-features = ["test-support"]
+
+# Keep application branches intact for source coverage. Dependency optimization
+# keeps headless rendering practical without optimizing away application paths.
+[profile.coverage]
+inherits = "dev"
+debug = 0
+incremental = false
+
+[profile.coverage.package."*"]
+opt-level = 1
+debug = 0
+
+[[test]]
+name = "model_contract"
+harness = false
+required-features = ["model-tests"]

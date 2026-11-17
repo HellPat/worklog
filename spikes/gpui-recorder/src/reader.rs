@@ -147,7 +147,7 @@ impl Reader {
         .with_context(|| format!("Cannot open Worklog database {}", path.display()))?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let database=connection.query_row("SELECT database_id FROM reader_state WHERE id=1 AND initialized=1",[],|r|r.get(0))
-            .context("Reader feed is not initialized. Open the latest Worklog app once, or run --check-db with TEAM_UP_SPIKE_DB set")?;
+            .context("Reader feed is not initialized. Open the latest Worklog app once, or run --check-db with WORKLOG_DB set")?;
         Ok(Self {
             connection,
             database,
@@ -221,11 +221,15 @@ impl Reader {
                 if *after < 0 || *after > current {
                     bail!("Cursor is ahead of this database or invalid; start a new read");
                 }
-                let sql="SELECT seq,entity_key,kind,time,previous_kind,previous_time,operation,payload FROM reader_changes
+                let sql="WITH latest_relevant AS (
+                    SELECT entity_key,MAX(seq) seq FROM reader_changes
                     WHERE seq>?1 AND seq<=?2 AND (
                         (time>=?3 AND time<?4 AND kind IN (SELECT value FROM json_each(?5)) AND (time,entity_key)>(?6,?7)) OR
                         (previous_time>=?3 AND previous_time<?4 AND previous_kind IN (SELECT value FROM json_each(?5)) AND (previous_time,entity_key)>(?6,?7)))
-                    ORDER BY seq LIMIT ?8";
+                    GROUP BY entity_key)
+                    SELECT c.seq,c.entity_key,c.kind,c.time,c.previous_kind,c.previous_time,c.operation,c.payload
+                    FROM reader_changes c JOIN latest_relevant l ON c.seq=l.seq
+                    ORDER BY c.seq LIMIT ?8";
                 let rows = tx
                     .prepare(sql)?
                     .query_map(
@@ -282,25 +286,6 @@ impl Reader {
             value["sequence"] = json!(c.seq);
             events.push(value);
         }
-        let events = if mode == "updates" {
-            // Metadata and text can change in one transaction. Keep only the
-            // last relevant operation for each identity within this batch.
-            let mut latest = std::collections::BTreeMap::new();
-            for event in events {
-                latest.insert(
-                    event["id"]
-                        .as_str()
-                        .context("Feed event has no identity")?
-                        .to_owned(),
-                    event,
-                );
-            }
-            let mut events: Vec<_> = latest.into_values().collect();
-            events.sort_by_key(|event| event["sequence"].as_i64().unwrap_or(0));
-            events
-        } else {
-            events
-        };
         let result = Page {
             schema: "worklog.timeline.v1".into(),
             mode: mode.into(),
@@ -352,14 +337,8 @@ impl Reader {
     }
     pub fn activity(&self, id: &str) -> Result<Value> {
         let id = id.strip_prefix("activity:").unwrap_or(id);
-        let payload: String = self
-            .connection
-            .query_row(
-                "SELECT payload FROM activity_events WHERE event_id=?1",
-                [id],
-                |r| r.get(0),
-            )
-            .context("Activity event was not found")?;
+        let payload = crate::activity_compression::load(&self.connection, id)
+            .context("Reading complete activity payload")?;
         Ok(
             json!({"schema":"worklog.activity.v1","id":format!("activity:{id}"),"payload":serde_json::from_str::<Value>(&payload)?}),
         )

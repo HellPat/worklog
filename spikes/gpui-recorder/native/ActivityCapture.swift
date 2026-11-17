@@ -21,6 +21,11 @@ func emit(_ value: [String: Any]) {
     fflush(stdout)
 }
 
+if CommandLine.arguments.contains("--permission-status") {
+    emit(["type": "status", "authorized": AXIsProcessTrusted()])
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--request") || CommandLine.arguments.contains("--watch-permission") {
     let request = CommandLine.arguments.contains("--request")
     if request {

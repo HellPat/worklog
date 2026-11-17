@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::{
     ffi::OsString,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -20,17 +20,23 @@ enum Format {
     name = "worklog",
     bin_name = "worklog",
     version,
-    about = "Read your local transcript and computer activity",
-    long_about = "Read-only local timeline access. GCF is the default output; --format json is available. Use timeline to read, --after to start after a message or breakpoint, --resume to continue from next_cursor, and --follow for live updates. These commands never open a window or start recording."
+    about = "Read your local timeline or import recorded audio",
+    long_about = "Timeline reads are read-only; import-audio explicitly writes recovered transcripts. GCF is the default output; --format json is available. Use timeline to read, --after to start after a message or breakpoint, --resume to continue from next_cursor, and --follow for live updates. These commands never open a window or start recording."
 )]
 struct Cli {
     #[arg(
         long = "database",
         alias = "db",
         global = true,
-        help = "SQLite database (also TEAM_UP_SPIKE_DB)"
+        help = "SQLite database (also WORKLOG_DB)"
     )]
     db: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        help = "Context session ID; applies its time intervals and data choices"
+    )]
+    session: Option<String>,
     #[arg(long, global = true, value_enum, default_value = "gcf")]
     format: Format,
     #[arg(
@@ -45,8 +51,13 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Import recorded WAV or Ogg Opus audio as timestamped transcript; recognition stays local.
+    ImportAudio(ImportAudioArgs),
     /// Print a ready-to-save SKILL.md in Markdown; no database is needed.
     Skill,
+    /// Create, inspect, pause, resume, finish, or delete local context sessions.
+    #[command(subcommand)]
+    Sessions(SessionCommand),
     /// Show transcript, activity, and annotations; defaults to today.
     #[command(alias = "read")]
     Timeline(TimelineArgs),
@@ -64,6 +75,95 @@ enum Command {
     /// Read the complete stored OS payload for an activity ID.
     Activity { id: String },
 }
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// List existing context sessions.
+    List,
+    /// Create a session from now, or a past timestamp/range.
+    Create {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        from: Option<DateTime<chrono::Utc>>,
+        #[arg(long, requires = "from")]
+        to: Option<DateTime<chrono::Utc>>,
+        #[arg(long, default_value="transcript", value_delimiter=',', value_parser=["transcript","activity"])]
+        include: Vec<String>,
+    },
+    Show {
+        id: String,
+    },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Finish {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    /// Print ready-to-copy agent instructions.
+    Prompt {
+        id: String,
+    },
+}
+// Only commands with a data source open local storage.
+enum DataCommand {
+    Timeline(TimelineArgs),
+    Updates(CursorArgs),
+    Watch(WatchArgs),
+    Days { limit: u32 },
+    Activity { id: String },
+    Sessions(SessionCommand),
+}
+impl Command {
+    fn into_data(self) -> Option<DataCommand> {
+        Some(match self {
+            Self::Skill | Self::ImportAudio(_) => return None,
+            Self::Timeline(args) => DataCommand::Timeline(args),
+            Self::Updates(args) => DataCommand::Updates(args),
+            Self::Watch(args) => DataCommand::Watch(args),
+            Self::Sessions(args) => DataCommand::Sessions(args),
+            Self::Days { limit } => DataCommand::Days { limit },
+            Self::Activity { id } => DataCommand::Activity { id },
+        })
+    }
+}
+
+#[derive(Args)]
+struct ImportAudioArgs {
+    /// Recorded WAV or finalized Ogg Opus file. Worklog filenames contain the recording start in UTC.
+    file: PathBuf,
+    /// Recording start, including timezone; overrides audio metadata and filename.
+    #[arg(long)]
+    start: Option<DateTime<chrono::Utc>>,
+    /// Import only audio at/after this absolute timestamp.
+    #[arg(long)]
+    from: Option<DateTime<chrono::Utc>>,
+    /// Import only audio before this absolute timestamp; clamped to the file end.
+    #[arg(long)]
+    to: Option<DateTime<chrono::Utc>>,
+    /// Speaker on this track: me or them.
+    #[arg(long,default_value="me",value_parser=["me","them"])]
+    speaker: String,
+    /// Spoken language code, or auto.
+    #[arg(long, default_value = "auto")]
+    language: String,
+    /// Replace overlapping transcript after a database backup. Refuses linked annotations.
+    #[arg(long)]
+    replace: bool,
+    /// Use reviewed absolute from_ms/to_ms/text passages instead of running recognition.
+    #[arg(long)]
+    transcript_json: Option<PathBuf>,
+}
+
 #[derive(Args)]
 struct TimelineArgs {
     #[command(flatten)]
@@ -111,14 +211,14 @@ struct ReadArgs {
         default_value = "transcript,activity,note,breakpoint,span,comment"
     )]
     kinds: Vec<String>,
-    #[arg(long,default_value_t=200,value_parser=clap::value_parser!(u32).range(1..=2000))]
+    #[arg(long,default_value_t=50,value_parser=clap::value_parser!(u32).range(1..=2000))]
     limit: u32,
 }
 #[derive(Args)]
 struct CursorArgs {
     #[arg(long)]
     cursor: String,
-    #[arg(long,default_value_t=200,value_parser=clap::value_parser!(u32).range(1..=2000))]
+    #[arg(long,default_value_t=50,value_parser=clap::value_parser!(u32).range(1..=2000))]
     limit: u32,
 }
 #[derive(Args)]
@@ -135,7 +235,7 @@ struct WatchArgs {
 }
 pub fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
     explicit
-        .or_else(|| std::env::var_os("TEAM_UP_SPIKE_DB").map(PathBuf::from))
+        .or_else(|| std::env::var_os("WORKLOG_DB").map(PathBuf::from))
         .map(Ok)
         .unwrap_or_else(|| {
             Ok(
@@ -269,27 +369,80 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<bool> {
         return Ok(false);
     }
     let cli = Cli::parse_from(args);
-    if matches!(&cli.command, Command::Skill) {
+    let cli = match cli.command {
+        Command::ImportAudio(args) => {
+            anyhow::ensure!(
+                cli.session.is_none(),
+                "Audio import does not use a context session"
+            );
+            let (start, start_source) = crate::slices::audio::import::resolve_start(
+                args.start,
+                &args.file,
+                io::stdin().is_terminal(),
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+            )?;
+            let request = crate::slices::audio::import::Request {
+                file: args.file,
+                start,
+                start_source,
+                from: args.from,
+                to: args.to,
+                source: if args.speaker == "me" {
+                    "microphone"
+                } else {
+                    "system audio"
+                }
+                .into(),
+                language: args.language,
+                replace: args.replace,
+                transcript_json: args.transcript_json,
+            };
+            let report = crate::slices::audio::import::import_with(
+                &request,
+                &database_path(cli.db)?,
+                crate::slices::audio::import::recognize,
+            )?;
+            output(
+                &serde_json::to_value(report)?,
+                if cli.json { Format::Json } else { cli.format },
+                false,
+                &mut io::stdout().lock(),
+            )?;
+            return Ok(true);
+        }
+        command => Cli { command, ..cli },
+    };
+    let Some(command) = cli.command.into_data() else {
         io::stdout()
             .lock()
             .write_all(include_bytes!("../../../skills/worklog/SKILL.md"))?;
         return Ok(true);
-    }
+    };
     let format = if cli.json { Format::Json } else { cli.format };
     let path = database_path(cli.db)?;
+    if let Some(id) = cli.session {
+        let manager = crate::context::Manager::open(&path)?;
+        return session_with(
+            command,
+            &id,
+            format,
+            &mut io::stdout().lock(),
+            &crate::time_source::SystemTime,
+            |id, request| manager.read(id, request, chrono::Utc::now().timestamp_millis()),
+        )
+        .map(|_| true);
+    }
+    if let DataCommand::Sessions(args) = command {
+        return sessions(args, &path, format).map(|_| true);
+    }
     let reader = Reader::open(&path)?;
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    match cli.command {
-        Command::Skill => unreachable!("Skill output returns before opening the database"),
-        Command::Timeline(args) => {
+    match command {
+        DataCommand::Timeline(args) => {
             let limit = args.query.limit as usize;
             let cursor = if let Some(token) = args.resume {
-                if explicit_scope(&args.query) {
-                    bail!(
-                        "A resume token already includes its date/range and entry types. Start a new timeline query to change them."
-                    );
-                }
                 token
             } else {
                 let page = reader.snapshot(scope(args.query, &reader)?, limit)?;
@@ -321,13 +474,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<bool> {
                 )?;
             }
         }
-        Command::Updates(args) => output(
+        DataCommand::Updates(args) => output(
             &serde_json::to_value(reader.next(&args.cursor, args.limit as usize)?)?,
             format,
             false,
             &mut out,
         )?,
-        Command::Watch(args) => {
+        DataCommand::Watch(args) => {
             if args.timeout == 0 && !args.stream {
                 bail!("--timeout 0 requires --stream; ordinary watch calls must be bounded");
             }
@@ -345,8 +498,144 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<bool> {
                 &mut out,
             )?;
         }
-        Command::Days { limit } => output(&reader.days(limit as usize)?, format, false, &mut out)?,
-        Command::Activity { id } => output(&reader.activity(&id)?, format, false, &mut out)?,
+        DataCommand::Sessions(_) => unreachable!("handled above"),
+        DataCommand::Days { limit } => {
+            output(&reader.days(limit as usize)?, format, false, &mut out)?
+        }
+        DataCommand::Activity { id } => output(&reader.activity(&id)?, format, false, &mut out)?,
     }
     Ok(true)
 }
+
+fn sessions(args: SessionCommand, path: &std::path::Path, format: Format) -> Result<()> {
+    let manager = crate::context::Manager::open(path)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let value = match args {
+        SessionCommand::List => serde_json::to_value(manager.list()?)?,
+        SessionCommand::Create {
+            name,
+            from,
+            to,
+            include,
+        } => {
+            if let Some(name) = &name {
+                anyhow::ensure!(
+                    !name.trim().is_empty() && name.len() <= 200,
+                    "Use a session name of 1–200 bytes"
+                );
+            }
+            let s = manager.create(
+                from.map(|t| t.timestamp_millis()).unwrap_or(now),
+                to.map(|t| t.timestamp_millis()),
+                now,
+            )?;
+            manager.permissions(
+                &s.id,
+                include.iter().any(|k| k == "transcript"),
+                include.iter().any(|k| k == "activity"),
+            )?;
+            if let Some(name) = name {
+                manager.rename(&s.id, &name)?;
+            }
+            serde_json::to_value(manager.get(&s.id)?)?
+        }
+        SessionCommand::Show { id } => serde_json::to_value(manager.get(&id)?)?,
+        SessionCommand::Prompt { id } => {
+            io::stdout()
+                .lock()
+                .write_all(manager.prompt(&id)?.as_bytes())?;
+            return Ok(());
+        }
+        SessionCommand::Pause { id } => {
+            manager.stop(&id, now)?;
+            serde_json::to_value(manager.get(&id)?)?
+        }
+        SessionCommand::Resume { id } => {
+            manager.restart(&id, now)?;
+            serde_json::to_value(manager.get(&id)?)?
+        }
+        SessionCommand::Finish { id } => {
+            manager.finish(&id, now)?;
+            serde_json::to_value(manager.get(&id)?)?
+        }
+        SessionCommand::Delete { id } => {
+            manager.delete(&id, now)?;
+            serde_json::json!({"deleted":id})
+        }
+        SessionCommand::Rename { id, name } => {
+            manager.rename(&id, &name)?;
+            serde_json::to_value(manager.get(&id)?)?
+        }
+    };
+    output(&value, format, false, &mut io::stdout().lock())
+}
+
+fn session_with(
+    command: DataCommand,
+    session: &str,
+    format: Format,
+    out: &mut impl Write,
+    time: &impl crate::time_source::TimeSource,
+    mut fetch: impl FnMut(&str, &crate::context::Request) -> Result<Value>,
+) -> Result<()> {
+    match command {
+        DataCommand::Timeline(args) => {
+            if explicit_scope(&args.query) {
+                bail!(
+                    "The Context session defines the time intervals and data choices; use timeline without date/range/include filters"
+                );
+            }
+            let mut request = crate::context::Request {
+                cursor: args.resume,
+                activity: None,
+                limit: args.query.limit as usize,
+            };
+            let deadline = args
+                .duration
+                .or(args.wait)
+                .map(|seconds| time.now() + Duration::from_secs(seconds));
+            loop {
+                let page = fetch(session, &request)?;
+                let ready = page["events"]
+                    .as_array()
+                    .is_some_and(|events| !events.is_empty())
+                    || page["has_more"] == true
+                    || page["mode"] == "snapshot";
+                let expired = deadline.is_some_and(|deadline| time.now() >= deadline);
+                if ready || expired || (!args.follow && args.wait.is_none()) {
+                    output(&page, format, args.follow, out)?;
+                }
+                if (!args.follow && (args.wait.is_none() || ready)) || expired {
+                    break;
+                }
+                request.cursor = Some(
+                    page["next_cursor"]
+                        .as_str()
+                        .context("Context response has no cursor")?
+                        .to_owned(),
+                );
+                if page["has_more"] != true {
+                    time.sleep(Duration::from_millis(250));
+                }
+            }
+            Ok(())
+        }
+        DataCommand::Activity { id } => output(
+            &fetch(
+                session,
+                &crate::context::Request {
+                    activity: Some(id),
+                    ..Default::default()
+                },
+            )?,
+            format,
+            false,
+            out,
+        ),
+        _ => bail!("With --session use timeline [--resume CURSOR] [--follow] or activity ID"),
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/cli_edges.rs"]
+mod contracts;

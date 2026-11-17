@@ -6,6 +6,7 @@ class Worklog < Formula
   head "https://github.com/HellPat/worklog.git", branch: "main"
 
   depends_on "rust" => :build
+  depends_on "cmake" => :build
   depends_on "sqldef/sqldef/sqlite3def"
   depends_on macos: :sonoma
 
@@ -16,6 +17,7 @@ class Worklog < Formula
            "--bin", "team-up-gpui-spike"
     mv bin/"team-up-gpui-spike", bin/"worklog"
     pkgshare.install "spikes/gpui-recorder/schema.sql"
+    pkgshare.install "licenses"
     prefix.install "LICENSE", "THIRD_PARTY_NOTICES.md"
   end
 
@@ -30,7 +32,7 @@ class Worklog < Formula
 
   test do
     assert_match "worklog 0.1.0", shell_output("#{bin}/worklog --version")
-    ENV["TEAM_UP_SPIKE_DB"] = testpath/"worklog.sqlite"
+    ENV["WORKLOG_DB"] = testpath/"worklog.sqlite"
     2.times { assert_match "Schema ready", shell_output("#{bin}/worklog --check-db") }
     assert_path_exists testpath/"worklog.sqlite"
   end

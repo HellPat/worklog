@@ -244,6 +244,7 @@ impl Panel {
                 port,
                 selections,
                 audio::CaptureOptions {
+                    transcribe: true,
                     model: self.settings.model,
                     audio_directory: Some(self.settings.folder.join("audio")),
                     retain_audio: self.settings.keep_audio,
@@ -378,8 +379,17 @@ impl Panel {
                     });
                     self.status = error;
                 }
+                AudioEvent::TranscriptionUnavailable(error) => self.status = error,
+                AudioEvent::Recovering { message, .. } => self.status = message,
+                AudioEvent::TranscriptionConnection { recovering, .. } => {
+                    self.status = if recovering {
+                        "Reconnecting transcription…".into()
+                    } else {
+                        String::new()
+                    }
+                }
                 AudioEvent::Ready => self.status.clear(),
-                AudioEvent::SourceReady { .. } => {}
+                AudioEvent::SourceReady { .. } | AudioEvent::DeviceReady { .. } => {}
                 AudioEvent::Partial { .. } => {}
             }
         }

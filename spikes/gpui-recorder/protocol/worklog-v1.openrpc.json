@@ -1,0 +1,257 @@
+{
+  "openrpc": "1.4.0",
+  "info": {
+    "title": "Worklog local protocol",
+    "version": "1.0.0"
+  },
+  "methods": [
+    {
+      "name": "initialize",
+      "params": [
+        {
+          "name": "protocol",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "const": 1
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "rpc.discover",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "sensors.list",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "sensor.start",
+      "params": [
+        {
+          "name": "sensor",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "audio",
+              "activity"
+            ]
+          }
+        },
+        {
+          "name": "config",
+          "required": true,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "name": "sensor.configure",
+      "params": [
+        {
+          "name": "sensor",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "audio",
+              "activity"
+            ]
+          }
+        },
+        {
+          "name": "config",
+          "required": true,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "name": "sensor.stop",
+      "params": [
+        {
+          "name": "sensor",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "audio",
+              "activity"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "name": "sensor.status",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "events.publish",
+      "params": [
+        {
+          "name": "kind",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "utterance",
+              "activity",
+              "comment"
+            ]
+          }
+        },
+        {
+          "name": "data",
+          "required": true,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "events.subscribe",
+      "params": [
+        {
+          "name": "cursor",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "live.update",
+      "params": [
+        {
+          "name": "key",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "audio",
+              "activity"
+            ]
+          }
+        },
+        {
+          "name": "value",
+          "required": true,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "name": "live.snapshot",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "storage.bootstrap",
+      "params": [
+        {
+          "name": "fixture",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "name": "host.shutdown",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    }
+  ]
+}

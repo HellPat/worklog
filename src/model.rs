@@ -9,14 +9,7 @@ pub struct Destination {
     pub id: String,
     pub title: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Segment {
-    pub id: Uuid,
-    pub source: String,
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
-    pub text: String,
-}
+pub use crate::transcript::Segment;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Batch {
     pub id: Uuid,

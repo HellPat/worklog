@@ -1,0 +1,9 @@
+{
+  "worklog_revision": 1,
+  "nemo_version": "0.3.0",
+  "nemo_commit": "20999cc921d2b14aa58708f61756a8b2e787ba20",
+  "cpp_httplib_version": "0.63.0",
+  "cpp_httplib_commit": "5bcfea7b90575c80a3e54a6967b11b39afa60d5c",
+  "issue": "https://github.com/NVIDIA/NeMo-Speech.cpp/issues/72",
+  "patch": "nemo-websocket.patch"
+}

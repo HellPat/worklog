@@ -1,4 +1,7 @@
 //! Local playback-reference echo cancellation. Raw recordings bypass this stage.
+#[cfg(test)]
+#[path = "../tests/unit/echo_reference.rs"]
+mod synchronization_contracts;
 use anyhow::{Context, Result};
 use sonora::{AudioProcessing, Config, StreamConfig, config::EchoCanceller};
 use std::{
@@ -55,6 +58,13 @@ impl Reference {
         Ok(())
     }
     pub fn frame(&self, start: i64) -> Result<[f32; FRAME]> {
+        self.frame_with_time(start, &crate::time_source::SystemTime)
+    }
+    fn frame_with_time(
+        &self,
+        start: i64,
+        time: &impl crate::time_source::TimeSource,
+    ) -> Result<[f32; FRAME]> {
         let mut history = self
             .history
             .lock()
@@ -62,16 +72,15 @@ impl Reference {
         let end = start + FRAME as i64;
         // Capture and loopback callbacks can arrive in either order. Wait only
         // for a recent render stream, never for output that is silent/inactive.
-        let deadline = Instant::now() + Duration::from_millis(30);
-        while history
-            .last
-            .is_some_and(|last| last.elapsed() < Duration::from_millis(100))
-            && history
-                .chunks
-                .last_key_value()
-                .is_some_and(|(time, data)| *time + (data.len() as i64) < end)
+        let deadline = time.now() + Duration::from_millis(30);
+        while history.last.is_some_and(|last| {
+            time.now().saturating_duration_since(last) < Duration::from_millis(100)
+        }) && history
+            .chunks
+            .last_key_value()
+            .is_some_and(|(time, data)| *time + (data.len() as i64) < end)
         {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(remaining) = deadline.checked_duration_since(time.now()) else {
                 break;
             };
             let (updated, timeout) = self

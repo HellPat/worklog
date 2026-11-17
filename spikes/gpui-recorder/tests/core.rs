@@ -694,3 +694,387 @@ fn live_delta_growth_does_not_reorder_timeline_rows() {
         .collect::<Vec<_>>();
     assert_eq!(before, after);
 }
+
+#[test]
+fn recorded_utterance_ends_and_actual_receipt_times_are_stored_separately() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("timings.sqlite");
+    let store = team_up_gpui_spike::Store::open(&path)?;
+    let start = chrono::DateTime::parse_from_rfc3339("2026-11-11T10:30:02+01:00")?
+        .with_timezone(&chrono::Utc);
+    let segment = team_up_gpui_spike::model::Segment {
+        id: uuid::Uuid::new_v4(),
+        source: "microphone".into(),
+        start,
+        end: start + chrono::Duration::seconds(7),
+        text: "A complete recorded utterance".into(),
+    };
+    let before = chrono::Utc::now().timestamp_millis();
+    let message = store
+        .ingest_segment(&segment)?
+        .ok_or_else(|| anyhow::anyhow!("Missing utterance"))?;
+    let after = chrono::Utc::now().timestamp_millis();
+    assert_eq!(
+        store.utterance_ends()?.get(&message.id),
+        Some(&segment.end.timestamp_millis())
+    );
+    let db = rusqlite::Connection::open(&path)?;
+    let received: i64 = db.query_row(
+        "SELECT received_at FROM transcript_audio WHERE utterance_id=?1",
+        [message.id],
+        |r| r.get(0),
+    )?;
+    assert!((before..=after).contains(&received));
+    db.execute(
+        "INSERT INTO utterances(time,speaker,text) VALUES(?1,'Me','Legacy import without an end')",
+        [start.timestamp_millis()],
+    )?;
+    assert_eq!(
+        store.utterance_ends()?.len(),
+        1,
+        "Legacy ends must not be invented"
+    );
+    Ok(())
+}
+
+#[test]
+fn live_extent_and_coordinate_mapping_handle_empty_anchors_edges_and_bad_clocks() -> Result<()> {
+    use chrono::TimeZone;
+    let now = chrono_tz::Europe::Berlin
+        .with_ymd_and_hms(2026, 11, 11, 12, 0, 0)
+        .single()
+        .ok_or_else(|| anyhow::anyhow!("Fixture clock"))?;
+    let day = now.date_naive();
+    let time = now.timestamp_millis();
+    let span = Span {
+        from: time - 1000,
+        to: time + 1000,
+    };
+    assert_eq!(
+        live_chart_span(span, day, time),
+        Span {
+            from: span.from,
+            to: time
+        }
+    );
+    let future = live_chart_span(
+        Span {
+            from: time + 100,
+            to: time + 200,
+        },
+        day,
+        time,
+    );
+    assert_eq!(local(future.from, false), "00:00");
+    assert_eq!(future.to, time);
+    assert_eq!(live_chart_span(span, day, time + 86400000), span);
+    assert_eq!(live_chart_span(span, day, i64::MAX), span);
+    assert_eq!(timeline_y_at(&[], 10), None);
+    assert_eq!(timeline_y_at(&[(20, 20.), (10, 10.)], 5), Some(10.));
+    assert_eq!(timeline_y_at(&[(20, 20.), (10, 10.)], 15), Some(15.));
+    assert_eq!(timeline_y_at(&[(20, 20.), (10, 10.)], 25), Some(20.));
+    assert_eq!(
+        time_at_timeline_y(&[], 200., 0., 100., Span { from: 0, to: 1000 }),
+        1000
+    );
+    assert_eq!(
+        time_at_timeline_y(
+            &[(100, f32::NAN)],
+            -10.,
+            0.,
+            100.,
+            Span { from: 0, to: 1000 }
+        ),
+        0
+    );
+    let overflow = vec![Utterance {
+        id: 1,
+        time: i64::MAX,
+        speaker: "Me".into(),
+        text: "last".into(),
+    }];
+    assert!(message_span(&overflow, 0, 0).is_none());
+    Ok(())
+}
+#[test]
+fn importing_transcripts_is_transactional_and_rejects_empty_or_malformed_content() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut store = Store::open(&d.path().join("imports.sqlite"))?;
+    let file = d.path().join("fixture.json");
+    for input in [
+        "not-json",
+        "{}",
+        "[]",
+        r#"[{"text":"No timestamp"}]"#,
+        r#"[{"time":100,"text":"first"},{"time":200}]"#,
+    ] {
+        std::fs::write(&file, input)?;
+        assert!(store.import_transcript(&file).is_err());
+        assert!(store.utterances()?.is_empty());
+    }
+    std::fs::write(
+        &file,
+        r#"[{"time":100,"text":"First"},{"time":200,"text":"Second"}]"#,
+    )?;
+    store.import_transcript(&file)?;
+    store.import_transcript(&file)?;
+    assert_eq!(
+        store
+            .utterances()?
+            .iter()
+            .map(|u| u.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["First", "Second"]
+    );
+    Ok(())
+}
+#[test]
+fn transcript_ingestion_rejects_invalid_intervals_and_preserves_other_speakers() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let store = Store::open(&d.path().join("speech.sqlite"))?;
+    let now = chrono::Utc::now();
+    let mut s = model::Segment {
+        id: uuid::Uuid::new_v4(),
+        source: "system audio".into(),
+        start: now,
+        end: now + chrono::Duration::seconds(1),
+        text: "   ".into(),
+    };
+    assert!(store.ingest_segment(&s)?.is_none());
+    assert!(store.utterances()?.is_empty());
+    s.text = "Other speaker".into();
+    s.end = now;
+    assert!(store.ingest_segment(&s).is_err());
+    s.end = now + chrono::Duration::seconds(1);
+    let u = store
+        .ingest_segment(&s)?
+        .ok_or_else(|| anyhow::anyhow!("No utterance"))?;
+    assert_eq!(u.speaker, "Them");
+    assert!(store.ingest_segment(&s)?.is_none());
+    assert_eq!(store.utterances()?.len(), 1);
+    Ok(())
+}
+#[test]
+fn legacy_connected_ranges_move_unlinked_endpoints_and_reject_reusing_linked_ones() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let store = Store::open(&d.path().join("legacy-ranges.sqlite"))?;
+    let a = store.add_timeline_entry(100, "", true)?;
+    let b = store.add_timeline_entry(200, "", true)?;
+    let note = Note {
+        span: Span { from: 50, to: 250 },
+        label: "Imported range".into(),
+        body: String::new(),
+    };
+    store.save_connected_span(&note, b, a)?;
+    assert_eq!(
+        store
+            .timeline_entries()?
+            .iter()
+            .map(|e| e.time)
+            .collect::<Vec<_>>(),
+        vec![50, 250]
+    );
+    let changed = Note {
+        span: Span { from: 40, to: 260 },
+        label: "Second".into(),
+        body: String::new(),
+    };
+    assert!(store.save_connected_span(&changed, a, b).is_err());
+    assert_eq!(store.notes()?.len(), 1);
+    let invalid = Note {
+        span: Span { from: 10, to: 10 },
+        label: "Invalid".into(),
+        body: String::new(),
+    };
+    assert!(store.update_note(&note, &invalid).is_err());
+    store.remove_range(&note)?;
+    assert!(store.remove_range(&note).is_err());
+    Ok(())
+}
+#[test]
+fn stored_legacy_replies_are_kept_in_order_and_grouped_by_utterance() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let p = d.path().join("replies.sqlite");
+    let mut store = Store::open(&p)?;
+    store.seed()?;
+    let first = store
+        .utterances()?
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("No fixture speech"))?
+        .id;
+    let db = rusqlite::Connection::open(p)?;
+    for body in ["First comment", "Second comment"] {
+        db.execute(
+            "INSERT INTO replies(utterance,body) VALUES(?1,?2)",
+            rusqlite::params![first, body],
+        )?;
+    }
+    assert_eq!(
+        store.all_replies()?.get(&first),
+        Some(&vec![
+            "First comment".to_owned(),
+            "Second comment".to_owned()
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn solo_speech_stays_centered_until_a_second_speaker_has_words() {
+    let me = Utterance {
+        id: 1,
+        time: 1000,
+        speaker: "Me".into(),
+        text: "Thinking aloud".into(),
+    };
+    assert!(transcript_placements(&[]).is_empty());
+    for placeholder in ["", "  ", "Listening…"] {
+        let rows = ordered_transcript_bubbles(
+            &[me.clone()],
+            &[LiveUtterance {
+                source: "system audio".into(),
+                time: 2000,
+                text: placeholder.into(),
+            }],
+        );
+        assert_eq!(
+            transcript_placements(&rows),
+            [SpeechPlacement::Center, SpeechPlacement::Center]
+        );
+    }
+    let rows = ordered_transcript_bubbles(
+        &[me],
+        &[LiveUtterance {
+            source: "system audio".into(),
+            time: 2000,
+            text: "A reply".into(),
+        }],
+    );
+    assert_eq!(
+        transcript_placements(&rows),
+        [SpeechPlacement::Right, SpeechPlacement::Left]
+    );
+}
+
+#[test]
+fn earlier_conversations_do_not_push_later_solo_speech_to_one_side() {
+    for gap in [299_999, 300_000, 600_000] {
+        let rows = ordered_transcript_bubbles(
+            &[
+                Utterance {
+                    id: 1,
+                    time: 1000,
+                    speaker: "Them".into(),
+                    text: "A call".into(),
+                },
+                Utterance {
+                    id: 2,
+                    time: 1000 + gap,
+                    speaker: "mE".into(),
+                    text: "My notes".into(),
+                },
+            ],
+            &[],
+        );
+        assert_eq!(
+            transcript_placements(&rows),
+            if gap < 300_000 {
+                vec![SpeechPlacement::Left, SpeechPlacement::Right]
+            } else {
+                vec![SpeechPlacement::Center, SpeechPlacement::Center]
+            }
+        );
+    }
+    let rows = ordered_transcript_bubbles(
+        &[
+            Utterance {
+                id: 1,
+                time: i64::MIN,
+                speaker: "Them".into(),
+                text: "Old".into(),
+            },
+            Utterance {
+                id: 2,
+                time: i64::MAX,
+                speaker: "Me".into(),
+                text: "New".into(),
+            },
+        ],
+        &[],
+    );
+    assert_eq!(
+        transcript_placements(&rows),
+        [SpeechPlacement::Center, SpeechPlacement::Center]
+    );
+}
+
+#[test]
+fn finalizing_a_reply_keeps_the_conversation_layout() {
+    let me = Utterance {
+        id: 1,
+        time: 1000,
+        speaker: "Me".into(),
+        text: "Hello".into(),
+    };
+    let live = ordered_transcript_bubbles(
+        &[me.clone()],
+        &[LiveUtterance {
+            source: "system audio".into(),
+            time: 2000,
+            text: "Hi".into(),
+        }],
+    );
+    let finished = ordered_transcript_bubbles(
+        &[
+            me,
+            Utterance {
+                id: 2,
+                time: 2000,
+                speaker: "Them".into(),
+                text: "Hi there".into(),
+            },
+        ],
+        &[],
+    );
+    assert_eq!(
+        transcript_placements(&live),
+        transcript_placements(&finished)
+    );
+}
+
+#[test]
+fn overlap_groups_require_real_cross_speaker_intersections() {
+    let utterance = |id, time, speaker: &str| Utterance {
+        id,
+        time,
+        speaker: speaker.into(),
+        text: "Speech".into(),
+    };
+    let rows = ordered_transcript_bubbles(
+        &[
+            utterance(1, 0, "Them"),
+            utterance(2, 12_000, "Me"),
+            utterance(3, 25_000, "Them"),
+        ],
+        &[],
+    );
+    let mut ends = [(1, 24_000), (2, 13_000), (3, 28_000)].into();
+    assert_eq!(speech_overlap_groups(&rows, &ends, 0), [0..2]);
+    ends.insert(1, 12_000); // Touching endpoints are turn-taking, not overlap.
+    assert!(speech_overlap_groups(&rows, &ends, 0).is_empty());
+    ends.remove(&1); // Missing end time is not evidence of overlap.
+    assert!(speech_overlap_groups(&rows, &ends, 0).is_empty());
+    let live = ordered_transcript_bubbles(
+        &[utterance(1, 0, "Them")],
+        &[LiveUtterance {
+            source: "microphone".into(),
+            time: 12_000,
+            text: "Yep".into(),
+        }],
+    );
+    ends.insert(1, 24_000);
+    assert_eq!(speech_overlap_groups(&live, &ends, 13_000), [0..2]);
+    let same =
+        ordered_transcript_bubbles(&[utterance(1, 0, "Me"), utterance(2, 12_000, "Me")], &[]);
+    assert!(speech_overlap_groups(&same, &ends, 0).is_empty());
+}

@@ -7,3 +7,6 @@
 *.sqlite*
 /spikes/gpui-recorder/evidence/
 /spikes/gpui-recorder/scripts/ui-driver
+
+# LLVM coverage output
+*.profraw

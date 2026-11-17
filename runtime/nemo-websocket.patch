@@ -1,0 +1,26 @@
+diff --git a/server/http/http_server.cpp b/server/http/http_server.cpp
+index 810dea2..02c59aa 100644
+--- a/server/http/http_server.cpp
++++ b/server/http/http_server.cpp
+@@ -1236,6 +1236,8 @@ struct Server::Impl {
+             std::string message;
+             for (;;) {
+                 const auto kind = socket.read(message);
++                if (kind == httplib::ws::ReadResult::Timeout)
++                    continue;
+                 if (kind == httplib::ws::ReadResult::Fail)
+                     break;
+                 try {
+diff --git a/server/http/s2s_realtime.cpp b/server/http/s2s_realtime.cpp
+index 1e5ba60..ef49eba 100644
+--- a/server/http/s2s_realtime.cpp
++++ b/server/http/s2s_realtime.cpp
+@@ -912,6 +912,8 @@ handle_s2s_realtime(
+     std::string message;
+     for (;;) {
+         const auto kind = socket.read(message);
++        if (kind == httplib::ws::ReadResult::Timeout)
++            continue;
+         if (kind == httplib::ws::ReadResult::Fail)
+             break;
+         try {

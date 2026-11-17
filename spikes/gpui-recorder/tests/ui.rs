@@ -145,6 +145,7 @@ impl Desktop {
                 "Run the real audio fixture preparation first"
             );
         }
+        team_up_gpui_spike::setup::complete(&self.folder.join("fixture.setup.json"))?;
         let mut command = Command::new(
             std::env::var_os("WORKLOG_UI_BINARY")
                 .map(PathBuf::from)
@@ -157,7 +158,7 @@ impl Desktop {
         }
         self.child = Some(
             command
-                .env("TEAM_UP_SPIKE_DB", self.folder.join("fixture.sqlite"))
+                .env("WORKLOG_DB", self.folder.join("fixture.sqlite"))
                 .env(
                     "TEAM_UP_SPIKE_TRANSCRIPT",
                     if self.folder.ends_with("audio") {
@@ -220,17 +221,9 @@ fn toggle(world: &mut Desktop) -> Result<()> {
 #[when("I open and close Settings")]
 fn settings(world: &mut Desktop) -> Result<()> {
     world.click("Settings")?;
-    world.wait("Engine: Nemotron")?;
+    world.wait("Nemotron")?;
     world.click("Back")?;
-    world.command(&[
-        "snapshot",
-        "--app",
-        APP,
-        "--wait-for-gone",
-        "button:Engine: Nemotron",
-        "--wait-timeout",
-        "5000",
-    ])?;
+    world.wait("Conversation transcript")?;
     Ok(())
 }
 #[when(expr = "I drag a range on the {string}")]
@@ -918,7 +911,7 @@ fn record_real_fixture(world: &mut Desktop) -> Result<()> {
     Ok(())
 }
 
-#[when("I use the live conversation notes and breakpoint composer")]
+#[when("I use the live conversation notes composer")]
 fn live_composer(world: &mut Desktop) -> Result<()> {
     let db = rusqlite::Connection::open(world.folder.join("fixture.sqlite"))?;
     db.execute("UPDATE utterances SET time=time+86400000", [])?;
@@ -1015,7 +1008,7 @@ fn live_composer(world: &mut Desktop) -> Result<()> {
     popup_action(world, "Add comment or note")?;
     world.wait("Remember to follow up tomorrow")?;
     world.set_field("Comment or take a note", "Next topic begins here")?;
-    popup_action(world, "Breakpoint")?;
+    popup_action(world, "Add comment or note")?;
     world.wait("Next topic begins here")?;
     let (notes, breaks): (i64, i64) = db.query_row(
         "SELECT count(*),sum(breakpoint) FROM timeline_entries",
@@ -1023,8 +1016,8 @@ fn live_composer(world: &mut Desktop) -> Result<()> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     ensure!(
-        notes == 2 && breaks == 1,
-        "Composer did not save a separate note and breakpoint"
+        notes == 2 && breaks == 0,
+        "Composer did not save comments without breakpoints"
     );
     world.command(&[
         "screenshot",
@@ -1032,7 +1025,7 @@ fn live_composer(world: &mut Desktop) -> Result<()> {
         APP,
         world
             .folder
-            .join("breakpoints.png")
+            .join("comments.png")
             .to_str()
             .context("Screenshot path")?,
     ])?;
@@ -1067,7 +1060,7 @@ fn live_composer(world: &mut Desktop) -> Result<()> {
     Ok(())
 }
 
-#[when("I use the centered timeline and create breakpoints without recording")]
+#[when("I use the centered timeline and create comments without recording")]
 fn driver_timeline(world: &mut Desktop) -> Result<()> {
     fn pick<'a>(node: &'a Value, name: &str) -> Option<&'a Value> {
         if node["name"].as_str() == Some(name) {
@@ -1092,7 +1085,7 @@ fn driver_timeline(world: &mut Desktop) -> Result<()> {
         .context("Missing transcript")?["bounds"]
         .clone();
     let composer =
-        pick(&layout["tree"], "Conversation notes").context("Missing composer")?["bounds"].clone();
+        pick(&layout["tree"], "Capture controls").context("Missing composer")?["bounds"].clone();
     let minimap =
         pick(&layout["tree"], "Day minimap").context("Missing minimap")?["bounds"].clone();
     let left = |b: &Value| b["x"].as_f64().unwrap_or(0.);
@@ -1152,58 +1145,48 @@ fn driver_timeline(world: &mut Desktop) -> Result<()> {
             .to_str()
             .context("Screenshot path")?,
     ])?;
+    let x = center(&minimap);
+    let y = minimap["y"].as_f64().context("Minimap y")?
+        + minimap["height"].as_f64().context("Minimap height")? / 2.;
+    world.command(&["--headed", "hover", "--xy", &format!("{x},{y}")])?;
+    world.wait("Timeline preview at")?;
+    ensure!(
+        world.reference("Breakpoint").is_err(),
+        "Retired breakpoint control returned"
+    );
+    world.command(&[
+        "screenshot",
+        "--app",
+        APP,
+        world
+            .folder
+            .join("minimap-lens.png")
+            .to_str()
+            .context("Screenshot path")?,
+    ])?;
     popup_action(world, "2026-11-10 · 0 spoken words")?;
     popup_action(world, "Hide sidebar")?;
     world.wait("Start recording in transcript")?;
     let controls = world.snapshot()?;
-    let breakpoint =
-        pick(&controls["tree"], "Breakpoint").context("Missing breakpoint")?["bounds"].clone();
+    ensure!(
+        world.reference("Breakpoint").is_err(),
+        "Removed breakpoint control is still visible"
+    );
     let record =
         pick(&controls["tree"], "Start recording").context("Missing record")?["bounds"].clone();
     let field = pick(&controls["tree"], "Comment or take a note")
         .context("Missing composer field")?["bounds"]
         .clone();
     let composer =
-        pick(&controls["tree"], "Conversation notes").context("Missing composer")?["bounds"]
-            .clone();
-    let group_center = (breakpoint["x"].as_f64().context("Breakpoint x")?
-        + record["x"].as_f64().context("Record x")?
-        + record["width"].as_f64().context("Record width")?)
-        / 2.;
+        pick(&controls["tree"], "Capture controls").context("Missing composer")?["bounds"].clone();
     ensure!(
-        (group_center - center(&composer)).abs() < 2.,
-        "Record and Breakpoint are not centered together"
+        (center(&record) - center(&composer)).abs() < 2.,
+        "Record is not centered"
     );
     let y = |b: &Value| b["y"].as_f64().unwrap_or(0.);
     ensure!(
-        (y(&breakpoint) - y(&record)).abs() < 2.,
-        "Breakpoint and Record are not on the same row"
-    );
-    ensure!(
         y(&record) + record["height"].as_f64().unwrap_or(0.) <= y(&field),
         "Actions are not above the comment field"
-    );
-    popup_action(world, "Breakpoint")?;
-    world.command(&[
-        "wait",
-        "--app",
-        APP,
-        "--text",
-        "Breakpoint at",
-        "--timeout",
-        "10000",
-    ])?;
-    let (count, body): (i64, String) =
-        db.query_row("SELECT count(*),body FROM timeline_entries", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-    ensure!(
-        count == 1 && body.is_empty(),
-        "Empty-text breakpoint was not saved"
-    );
-    ensure!(
-        world.reference("Stop recording").is_err(),
-        "Breakpoint started recording"
     );
     world.set_field("Comment or take a note", "A note before recording")?;
     popup_action(world, "Add comment or note")?;
@@ -1214,7 +1197,7 @@ fn driver_timeline(world: &mut Desktop) -> Result<()> {
         APP,
         world
             .folder
-            .join("independent-breakpoint.png")
+            .join("independent-comment.png")
             .to_str()
             .context("Screenshot path")?,
     ])?;
@@ -1227,5 +1210,244 @@ fn driver_timeline(world: &mut Desktop) -> Result<()> {
         world.reference("Hide sidebar").is_ok(),
         "Sidebar is collapsed after restart"
     );
+    Ok(())
+}
+
+#[when("I review the grouped capture settings")]
+fn grouped_capture_settings(world: &mut Desktop) -> Result<()> {
+    world.click("Settings")?;
+    world.wait("Microphone input device")?;
+    ensure!(
+        world.reference("Hide sidebar").is_err(),
+        "Settings still has a sidebar"
+    );
+    for name in [
+        "Your voice",
+        "Other speakers",
+        "Computer activity",
+        "Worklog’s own activity",
+        "Hidden",
+        "Visible",
+        "Test microphone",
+        "Play test sound",
+        "Nemotron",
+        "Whisper",
+        "Parakeet",
+        "Start Worklog when I log in",
+        "Start recording when Worklog opens",
+        "Never · record all day",
+        "Word errors · lower is better",
+        "11% means about 11 word errors per 100 words in the reference transcript. This is Word Error Rate (WER): words misheard, missed or added.",
+        "Open ASR Leaderboard · v1.15.1 · 2026-11-10",
+    ] {
+        world.named(name)?;
+    }
+    world.click("Whisper")?;
+    let path = world.folder.join("fixture.audio.json");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while team_up_gpui_spike::audio_settings::AudioSettings::load(&path).model
+        != team_up_gpui_spike::local_audio::ModelChoice::Whisper
+    {
+        ensure!(
+            std::time::Instant::now() < end,
+            "Engine choice was not saved"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    world.click("Review setup")?;
+    world.wait("Start using Worklog")?;
+    world.wait("Open Settings")?;
+    world.click("Open Settings")?;
+    world.wait("Whisper")?;
+    ensure!(
+        world.reference("Hide sidebar").is_err(),
+        "Setup returned to an unbounded Settings layout"
+    );
+    world.click("Back")?;
+    world.wait("Conversation transcript")?;
+    Ok(())
+}
+
+#[when("I manage a context session from the timeline")]
+fn scoped_agent_range(world: &mut Desktop) -> Result<()> {
+    world.wait("For Codex / Claude")?;
+    for removed in [
+        "Label range",
+        "Annotation label",
+        "Open whole day span",
+        "Show details",
+        "Show less",
+    ] {
+        ensure!(
+            world.reference(removed).is_err(),
+            "Removed feature remains visible: {removed}"
+        );
+    }
+    let axis = world.named("Transcript range selector")?["bounds"].clone();
+    let x =
+        axis["x"].as_f64().context("Axis x")? + axis["width"].as_f64().context("Axis width")? / 2.;
+    let y = axis["y"].as_f64().context("Axis y")?
+        + axis["height"].as_f64().context("Axis height")? / 2.;
+    world.command(&["--headed", "hover", "--xy", &format!("{x},{y}")])?;
+    world.wait("Actions at")?;
+    fn action_name(node: &Value) -> Option<String> {
+        if let Some(name) = node["name"]
+            .as_str()
+            .filter(|name| name.starts_with("Actions at "))
+        {
+            return Some(name.into());
+        }
+        node["children"].as_array()?.iter().find_map(action_name)
+    }
+    let name = action_name(&world.snapshot()?["tree"]).context("Missing insertion button")?;
+    popup_action(world, &name)?;
+    popup_action(world, "Start context here")?;
+    world.wait("Context session Live")?;
+    let path = world.folder.join("fixture.sqlite");
+    let manager = team_up_gpui_spike::context::Manager::open(&path)?;
+    let sessions = manager.list()?;
+    ensure!(
+        sessions.len() == 1,
+        "Opening one range created more than one session"
+    );
+    let id = &sessions[0].id;
+    popup_action(world, "Pause context session")?;
+    world.wait("Context session Paused")?;
+    popup_action(world, "Resume context session")?;
+    world.wait("Context session Live")?;
+    let range = manager.get(id)?;
+    ensure!(
+        range.intervals.len() == 2 && range.intervals[0].1.is_some(),
+        "Restart did not exclude paused time"
+    );
+    popup_action(world, "Include Activity")?;
+    ensure!(
+        manager.get(id)?.activity,
+        "Activity permission was not saved"
+    );
+    let _ = manager.read(
+        id,
+        &Default::default(),
+        chrono::Utc::now().timestamp_millis(),
+    )?;
+    world.wait("Last read")?;
+    let prompt = manager.prompt(id)?;
+    ensure!(
+        prompt.contains(id) && prompt.contains("--wait 30") && !prompt.contains("--api-key"),
+        "Incomplete context prompt"
+    );
+    popup_action(world, "Finish context session")?;
+    ensure!(
+        manager.get(id)?.finished_at.is_some(),
+        "Session did not finish"
+    );
+    manager.read(
+        id,
+        &Default::default(),
+        chrono::Utc::now().timestamp_millis(),
+    )?;
+    popup_action(world, "Delete context session")?;
+    ensure!(manager.get(id).is_err(), "Deleted context still exists");
+    Ok(())
+}
+#[when("I inspect repeated activity headlines and minimap hours")]
+fn page_tree_and_hours(world: &mut Desktop) -> Result<()> {
+    let store = team_up_gpui_spike::Store::open(&world.folder.join("fixture.sqlite"))?;
+    let now = chrono::Utc::now();
+    for (i, action) in ["application", "click", "accessibility"].iter().enumerate() {
+        store.ingest_activity(team_up_gpui_spike::activity::ActivityPayload {
+            event_id: format!("page-tree-{i}"),
+            time: now.timestamp_millis() + i as i64,
+            application: "Chrome".into(),
+            window: "Shared page headline".into(),
+            action: (*action).into(),
+            metadata: serde_json::json!({"event":{"notification":"AXTitleChanged"}}),
+            ..Default::default()
+        })?;
+    }
+    popup_action(
+        world,
+        &format!(
+            "{} · 0 spoken words",
+            now.with_timezone(&chrono_tz::Europe::Berlin).date_naive()
+        ),
+    )?;
+    world.wait("Expand page Shared page headline")?;
+    ensure!(
+        world.reference("Show details").is_err() && world.reference("Show less").is_err(),
+        "Old expansion controls remain"
+    );
+    popup_action(world, "Expand page Shared page headline")?;
+    world.wait("Collapse page Shared page headline")?;
+    world.wait("Page title updated")?;
+    world.wait("00:00")?;
+    world.command(&[
+        "screenshot",
+        "--app",
+        APP,
+        world
+            .folder
+            .join("page-tree-hours.png")
+            .to_str()
+            .context("Screenshot path")?,
+    ])?;
+    Ok(())
+}
+
+#[when("I inspect utterance ranges and middle timeline marks")]
+fn utterance_ranges_and_scale(world: &mut Desktop) -> Result<()> {
+    use chrono::TimeZone;
+    let day = chrono::Utc::now()
+        .with_timezone(&chrono_tz::Europe::Berlin)
+        .date_naive()
+        .pred_opt()
+        .context("No previous day")?;
+    let start = chrono_tz::Europe::Berlin
+        .from_local_datetime(
+            &day.and_hms_opt(10, 30, 2)
+                .context("Invalid fixture clock")?,
+        )
+        .single()
+        .context("Ambiguous fixture clock")?
+        .with_timezone(&chrono::Utc);
+    let store = team_up_gpui_spike::Store::open(&world.folder.join("fixture.sqlite"))?;
+    for (offset, text) in [
+        (0, "A precisely timed utterance"),
+        (3000, "The later utterance"),
+    ] {
+        store.ingest_segment(&team_up_gpui_spike::model::Segment {
+            id: uuid::Uuid::new_v4(),
+            source: "microphone".into(),
+            start: start + chrono::Duration::seconds(offset),
+            end: start + chrono::Duration::seconds(offset + 7),
+            text: text.into(),
+        })?;
+    }
+    let words: usize = store
+        .utterances()?
+        .iter()
+        .filter(|u| {
+            chrono::DateTime::from_timestamp_millis(u.time)
+                .unwrap_or_default()
+                .with_timezone(&chrono_tz::Europe::Berlin)
+                .date_naive()
+                == day
+        })
+        .map(|u| u.text.split_whitespace().count())
+        .sum();
+    popup_action(world, &format!("{day} · {words} spoken words"))?;
+    world.wait("Speech time 10:30:02–10:30:09")?;
+    world.wait("Hour 11:00")?;
+    world.wait("10-minute mark 10:40")?;
+    world.command(&[
+        "screenshot",
+        "--app",
+        APP,
+        world
+            .folder
+            .join("utterance-times.png")
+            .to_str()
+            .context("Screenshot path")?,
+    ])?;
     Ok(())
 }

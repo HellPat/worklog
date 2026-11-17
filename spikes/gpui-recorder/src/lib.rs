@@ -1,16 +1,39 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
-pub mod activity;
-pub mod audio_settings;
+pub mod context;
+#[cfg(feature = "desktop")]
+pub mod gui;
+pub mod host;
+pub mod slices;
+#[cfg(test)]
+#[path = "../tests/unit/store_failures.rs"]
+mod storage_failure_contracts;
+// Compatibility exports keep existing CLI/readers and tests on the same types.
+pub use slices::activity;
+use slices::activity::storage as activity_compression;
+#[path = "../../../src/audio_archive.rs"]
+pub mod audio_archive;
+#[path = "../../../src/audio_queue.rs"]
+pub mod audio_queue;
+pub use slices::audio::benchmarks;
+pub use slices::audio::settings as audio_settings;
 pub mod cli;
+pub use slices::audio::device_test;
 #[path = "../../../src/echo.rs"]
 pub mod echo;
 pub mod navigation;
 pub mod reader;
-pub mod recording;
+pub use slices::audio::sensor as recording;
+mod platform_os;
+pub mod setup;
+pub mod shutdown;
+pub mod startup;
+#[path = "../../../src/time_source.rs"]
+pub mod time_source;
 // Reuse the local capture/transcription core, without depending on the legacy UI.
 #[path = "../../../src/audio.rs"]
 pub mod local_audio;
-#[path = "../../../src/model.rs"]
+pub mod minimap;
+#[path = "../../../src/transcript.rs"]
 pub mod model;
 use anyhow::{Result, bail};
 use chrono::{DateTime, TimeZone};
@@ -110,6 +133,32 @@ pub fn reconcile_schema(path: &Path, schema: &str) -> Result<()> {
     let tx = connection.unchecked_transaction()?;
     tx.execute_batch(plan)
         .context("Applying the sqlite3def schema plan")?;
+    // sqldef safe mode skips replacing existing triggers because that requires
+    // DROP TRIGGER. Reconcile just the desired triggers, parsed by SQLite itself,
+    // without enabling destructive table/column changes in the planner.
+    let desired = Connection::open_in_memory()?;
+    desired.execute_batch(schema)?;
+    let triggers = desired
+        .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger'")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (name, sql) in triggers {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
+                [&name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.as_deref() != Some(sql.as_str()) {
+            tx.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS \"{}\";",
+                name.replace('"', "\"\"")
+            ))?;
+            tx.execute_batch(&sql)?;
+        }
+    }
+
     let violations: i64 =
         tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
             r.get(0)
@@ -306,81 +355,51 @@ pub struct Note {
     pub label: String,
     pub body: String,
 }
-#[derive(Clone, Debug)]
-pub struct Utterance {
-    pub id: i64,
-    pub time: i64,
-    pub speaker: String,
-    pub text: String,
-}
-#[derive(Clone, Debug)]
-pub struct LiveUtterance {
-    pub source: String,
-    pub time: i64,
-    pub text: String,
-}
-#[derive(Clone, Debug)]
-pub struct TranscriptBubble {
-    pub utterance_id: Option<i64>,
-    pub source: String,
-    pub time: i64,
-    pub speaker: String,
-    pub text: String,
-}
-/// Streaming text occupies its chronological position from its first delta.
-/// Finalization changes its contents/style, rather than moving it past notes.
-pub fn ordered_transcript_bubbles(
-    utterances: &[Utterance],
-    drafts: &[LiveUtterance],
-) -> Vec<TranscriptBubble> {
-    let mut rows: Vec<_> = utterances
-        .iter()
-        .map(|u| TranscriptBubble {
-            utterance_id: Some(u.id),
-            source: if u.speaker.eq_ignore_ascii_case("Me") {
-                "microphone"
-            } else {
-                "system audio"
-            }
-            .into(),
-            time: u.time,
-            speaker: u.speaker.clone(),
-            text: u.text.clone(),
-        })
-        .chain(drafts.iter().map(|draft| {
-            TranscriptBubble {
-                utterance_id: None,
-                source: draft.source.clone(),
-                time: draft.time,
-                speaker: if draft.source == "microphone" {
-                    "Me"
-                } else {
-                    "Them"
-                }
-                .into(),
-                text: draft.text.clone(),
-            }
-        }))
-        .collect();
-    rows.sort_by(|a, b| a.time.cmp(&b.time).then_with(|| a.source.cmp(&b.source)));
-    rows
-}
+pub use slices::audio::contract::*;
 pub struct Store {
     connection: Connection,
     path: std::path::PathBuf,
+    activity_codec: std::cell::RefCell<activity_compression::Codec>,
 }
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         reconcile_schema(path, include_str!("../schema.sql"))?;
         let connection = Connection::open(path)?;
-        connection.execute_batch("PRAGMA foreign_keys=ON;")?;
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
+        let activity_codec =
+            std::cell::RefCell::new(activity_compression::Codec::open(&connection)?);
         let store = Self {
+            activity_codec,
             connection,
             path: path.to_path_buf(),
         };
         store.link_legacy_spans()?;
         store.initialize_reader()?;
+        context::migrate(&store.connection)?;
         Ok(store)
+    }
+    /// GUI and subscribers never migrate, train dictionaries, or write capture data.
+    pub fn open_view(path: &Path) -> Result<Self> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Self {
+            connection,
+            path: path.to_owned(),
+            activity_codec: std::cell::RefCell::new(activity_compression::Codec::read_only()?),
+        })
+    }
+
+    pub fn all_replies(&self) -> Result<std::collections::BTreeMap<i64, Vec<String>>> {
+        let mut result = std::collections::BTreeMap::<i64, Vec<String>>::new();
+        let mut statement = self
+            .connection
+            .prepare("SELECT utterance,body FROM replies ORDER BY id")?;
+        for row in statement.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, body) = row?;
+            result.entry(id).or_default().push(body);
+        }
+        Ok(result)
     }
     fn initialize_reader(&self) -> Result<()> {
         let tx = self.connection.unchecked_transaction()?;
@@ -399,6 +418,45 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+    pub fn change_cursor(&self) -> Result<i64> {
+        Ok(self.connection.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM reader_changes",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn changes_since(&self, cursor: i64) -> Result<host::protocol::Page> {
+        anyhow::ensure!(
+            cursor >= 0 && cursor <= self.change_cursor()?,
+            "Invalid change cursor"
+        );
+        let changes=self.connection.prepare("SELECT seq,kind,entity_key,operation,time FROM reader_changes WHERE seq>?1 ORDER BY seq LIMIT 500")?.query_map([cursor],|r|Ok(host::protocol::Change{seq:r.get(0)?,kind:r.get(1)?,key:r.get(2)?,operation:r.get(3)?,time:r.get(4)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(host::protocol::Page {
+            cursor: changes.last().map(|c| c.seq).unwrap_or(cursor),
+            changes,
+        })
+    }
+
+    pub fn add_comment_once(&self, id: &str, time: i64, body: &str) -> Result<i64> {
+        let tx = self.connection.unchecked_transaction()?;
+        if let Some(id) = tx
+            .query_row(
+                "SELECT result_id FROM sensor_commands WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+        {
+            return Ok(id);
+        }
+        let result = self.add_timeline_entry(time, body, false)?;
+        tx.execute(
+            "INSERT INTO sensor_commands(id,result_id) VALUES(?1,?2)",
+            params![id, result],
+        )?;
+        tx.commit()?;
+        Ok(result)
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -467,76 +525,7 @@ impl Store {
         transaction.commit()?;
         Ok(())
     }
-    pub fn utterances(&self) -> Result<Vec<Utterance>> {
-        Ok(self
-            .connection
-            .prepare("SELECT id,time,speaker,text FROM utterances ORDER BY time")?
-            .query_map([], |r| {
-                Ok(Utterance {
-                    id: r.get(0)?,
-                    time: r.get(1)?,
-                    speaker: r.get(2)?,
-                    text: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-    pub fn ingest_segment(&self, segment: &model::Segment) -> Result<Option<Utterance>> {
-        let from = segment.start.timestamp_millis();
-        let to = segment.end.timestamp_millis();
-        if segment.text.trim().is_empty() {
-            return Ok(None);
-        }
-        if to <= from {
-            bail!("Transcript end must be after its start");
-        }
-        let tx = self.connection.unchecked_transaction()?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM transcript_audio WHERE id=?1)",
-            [segment.id.to_string()],
-            |r| r.get(0),
-        )?;
-        if exists {
-            return Ok(None);
-        }
-        let speaker = if segment.source == "microphone" {
-            "Me"
-        } else {
-            "Them"
-        };
-        tx.execute(
-            "INSERT INTO utterances(time,speaker,text) VALUES(?1,?2,?3)",
-            params![from, speaker, segment.text.trim()],
-        )?;
-        let id = tx.last_insert_rowid();
-        tx.execute(
-            r#"INSERT INTO transcript_audio(id,utterance_id,"end",source) VALUES(?1,?2,?3,?4)"#,
-            params![segment.id.to_string(), id, to, segment.source],
-        )?;
-        tx.execute("INSERT OR IGNORE INTO span_messages SELECT id,?1 FROM notes WHERE ?2 BETWEEN start AND end", params![id,from])?;
-        tx.commit()?;
-        Ok(Some(Utterance {
-            id,
-            time: from,
-            speaker: speaker.into(),
-            text: segment.text.trim().into(),
-        }))
-    }
-    pub fn recorded_activity(&self) -> Result<Vec<(Span, u8)>> {
-        let mut statement = self.connection.prepare(r#"SELECT u.time,a."end",u.speaker FROM transcript_audio a JOIN utterances u ON u.id=a.utterance_id ORDER BY u.time"#)?;
-        let spans = statement
-            .query_map([], |r| {
-                Ok((
-                    Span {
-                        from: r.get(0)?,
-                        to: r.get(1)?,
-                    },
-                    if r.get::<_, String>(2)? == "Me" { 1 } else { 2 },
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(combine_activity(&spans))
-    }
+
     fn link_legacy_spans(&self) -> Result<()> {
         let tx = self.connection.unchecked_transaction()?;
         let missing=tx.prepare("SELECT id,start,end FROM notes WHERE id NOT IN (SELECT span_id FROM span_breakpoints)")?
@@ -717,38 +706,7 @@ impl Store {
         }
         Ok(())
     }
-    pub fn ingest_activity(
-        &self,
-        event: activity::ActivityPayload,
-    ) -> Result<Option<activity::ActivityEntry>> {
-        let payload = serde_json::to_string(&event)?;
-        let changed=self.connection.execute("INSERT OR IGNORE INTO activity_events(event_id,time,application,action,payload) VALUES(?1,?2,?3,?4,?5)",params![event.event_id,event.time,event.application,event.action,payload])?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        Ok(Some(activity::ActivityEntry {
-            id: self.connection.last_insert_rowid(),
-            event: std::sync::Arc::new(event),
-        }))
-    }
-    pub fn activity_for_day(&self, day: chrono::NaiveDate) -> Result<Vec<activity::ActivityEntry>> {
-        let now = chrono::Utc::now().timestamp_millis();
-        let start = day_time_span(day, now).from;
-        let end = day
-            .succ_opt()
-            .map(|next| day_time_span(next, now).from)
-            .unwrap_or(start + 86_400_000);
-        let rows=self.connection.prepare("SELECT id,payload FROM activity_events WHERE time>=?1 AND time<?2 ORDER BY time,id")?
-            .query_map(params![start,end],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter()
-            .map(|(id, payload)| {
-                Ok(activity::ActivityEntry {
-                    id,
-                    event: std::sync::Arc::new(serde_json::from_str(&payload)?),
-                })
-            })
-            .collect()
-    }
+
     pub fn reply(&self, utterance: i64, body: &str) -> Result<()> {
         if body.trim().is_empty() {
             bail!("Enter a reply");
